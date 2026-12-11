@@ -2,192 +2,194 @@ import asyncio
 import os
 from playwright.async_api import async_playwright
 
+from src.utils import is_photo_url, normalize_nickname
+
+
+FAVORITES_ITEM_SELECTOR = (
+    'div[data-e2e="favorites-item"] a[href*="/video/"], '
+    'div[data-e2e="favorites-item"] a[href*="/photo/"], '
+    'div[data-e2e="favorites-item"] a[href*="/item/"]'
+)
+FAVORITES_LIST_FALLBACK_SELECTOR = (
+    'div[data-e2e="favorites-list"] a[href*="/video/"], '
+    'div[data-e2e="favorites-list"] a[href*="/photo/"], '
+    'div[data-e2e="favorites-list"] a[href*="/item/"]'
+)
+SUPPORTED_PATH_MARKERS = ("/video/", "/photo/", "/item/")
+FAVORITES_TAB_LABELS = ("Favorites", "Збережене", "Обране", "Избранное")
+
+
 class TikTokScraper:
-    def __init__(self, nickname):
-        self.nickname = nickname
-        self.base_url = f"https://www.tiktok.com/@{nickname}"
-        self.user_data_dir = os.path.join(os.getcwd(), "browser_profile")
+    def __init__(self, nickname, cookies_path="tiktok_cookies.txt", user_data_dir=None):
+        self.nickname = normalize_nickname(nickname)
+        self.base_url = f"https://www.tiktok.com/@{self.nickname}"
+        self.cookies_path = cookies_path
+        self.user_data_dir = user_data_dir or os.path.join(os.getcwd(), "browser_profile")
 
-    async def get_favorite_urls(self, count=100):
-        """
-        Uses Playwright to scrape favorite video URLs.
-        Requires the user to be logged in.
-        """
-        async with async_playwright() as p:
-            # Using persistent context to keep login session
-            context = await p.chromium.launch_persistent_context(
-                self.user_data_dir,
-                headless=False, # Keep it visible so user can log in if needed
-                args=["--disable-blink-features=AutomationControlled"]
-            )
-            
-            page = await context.new_page()
-            print(f"[*] Navigating to {self.base_url}...")
-            await page.goto(self.base_url)
-            
-            print("[!] Please log in if prompted. If you are already logged in, stay on the page.")
-            print("[*] Monitoring page status...")
+    @staticmethod
+    def _matches_media_type(url, media_type):
+        if media_type == "photos":
+            return is_photo_url(url)
+        if media_type == "videos":
+            return "/video/" in url
+        return True
 
-            # 1. Ensure we are on the Favorites tab
-            try:
-                # Try multiple ways to find the favorites tab
-                fav_tab = None
-                
-                # Method A: data-e2e
-                fav_tab = await page.query_selector('div[data-e2e="favorites-tab"]')
-                
-                # Method B: Text search (English)
-                if not fav_tab:
-                    fav_tab = await page.get_by_text("Favorites", exact=True).first
-                    if await fav_tab.count() == 0: fav_tab = None
-                
-                # Method C: Text search (Ukrainian)
-                if not fav_tab:
-                    fav_tab = await page.get_by_text("Збережене", exact=True).first
-                    if await fav_tab.count() == 0: fav_tab = None
+    async def _try_open_favorites_tab(self, page):
+        """Attempt to locate and click the Favorites tab automatically."""
+        try:
+            await page.wait_for_load_state("domcontentloaded", timeout=15000)
+            await asyncio.sleep(2)
 
-                if fav_tab:
-                    print("[*] Found Favorites tab. Clicking...")
-                    try:
-                        # If it's a Locator (Method B/C), we need to handle differently
-                        if hasattr(fav_tab, "click"):
-                            await fav_tab.click()
-                        else:
-                            await page.click('div[data-e2e="favorites-tab"]')
-                    except:
-                        pass
+            tab = await page.query_selector('[data-e2e="favorites-tab"]')
+            if tab:
+                print("[*] Found Favorites tab. Opening...")
+                await tab.click()
+                await asyncio.sleep(3)
+                return True
+
+            for label in FAVORITES_TAB_LABELS:
+                locator = page.get_by_text(label, exact=True).first
+                if await locator.count() > 0:
+                    print(f"[*] Found '{label}' tab. Opening...")
+                    await locator.click()
                     await asyncio.sleep(3)
-                else:
-                    print("[!] Could not auto-detect Favorites tab. PLEASE CLICK IT MANUALLY in the browser window.")
-            except Exception as e:
-                print(f"[*] Note: Auto-navigation to tab failed. Please ensure you are on the Favorites page.")
+                    return True
 
-            # Increased timeout and more robust waiting logic
-            urls = set()
-            timeout_limit = 180 # 3 minutes
-            start_time = asyncio.get_event_loop().time()
-            
-            print("[*] Waiting for you to be on the Favorites page and for videos to load...")
-            
-            while len(urls) < count:
-                # Provide feedback every 15 seconds if nothing found
-                elapsed = asyncio.get_event_loop().time() - start_time
-                
-                # 2. Focus strictly on the confirmed favorites selector
-                print("[*] Searching for videos with data-e2e='favorites-item'...")
-                
-                # Primary search for the confirmed favorites items
-                # Include video posts and photo/collage posts which may use different URL patterns
-                video_elements = await page.query_selector_all(
-                    'div[data-e2e="favorites-item"] a[href*="/video/"], '
-                    'div[data-e2e="favorites-item"] a[href*="/photo/"], '
-                    'div[data-e2e="favorites-item"] a[href*="/item/"]'
+            print("[!] Could not auto-detect the Favorites tab.")
+            print("[!] Please click the 'Favorites' / 'Обране' tab manually in the browser window.")
+            return False
+        except Exception:
+            print("[!] Please log in (if needed) and click the 'Favorites' / 'Обране' tab in the browser.")
+            return False
+
+    async def get_favorite_urls(self, count=100, media_type="all"):
+        """
+        Use Playwright to scrape favorite video and photo URLs in display order.
+        Opens a visible browser so the user can log in if needed.
+        """
+        collected = []
+        collected_set = set()
+        seen_all = set()
+
+        async with async_playwright() as p:
+            try:
+                context = await p.chromium.launch_persistent_context(
+                    self.user_data_dir,
+                    headless=False,
+                    args=["--disable-blink-features=AutomationControlled"],
                 )
-                
-                if not video_elements:
-                    # Fallback to general favorites container if the items are nested differently
-                    video_elements = await page.query_selector_all(
-                        'div[data-e2e="favorites-list"] a[href*="/video/"], '
-                        'div[data-e2e="favorites-list"] a[href*="/photo/"], '
-                        'div[data-e2e="favorites-list"] a[href*="/item/"]'
-                    )
+            except Exception as e:
+                raise RuntimeError(
+                    "Could not open the browser profile. Make sure no other Chrome/Playwright "
+                    f"window from this tool is already running. Details: {e}"
+                ) from e
 
-                if video_elements:
-                    for el in video_elements:
+            page = context.pages[0] if context.pages else await context.new_page()
+            print(f"[*] Opening {self.base_url} in browser...")
+            try:
+                await page.goto(self.base_url, wait_until="domcontentloaded", timeout=30000)
+            except Exception as e:
+                print(f"[!] Navigation warning: {e}")
+
+            print("[*] If you are not logged in, please log in inside the browser window.")
+            await self._try_open_favorites_tab(page)
+
+            timeout_limit = 180
+            start_time = asyncio.get_running_loop().time()
+            last_status_time = -15
+            idle_scrolls = 0
+            max_idle_scrolls = 4
+
+            print(f"[*] Scanning Favorites (target: {count}, filter: {media_type})...")
+
+            try:
+                while len(collected) < count:
+                    elapsed = asyncio.get_running_loop().time() - start_time
+                    if elapsed > timeout_limit:
+                        print("[-] Reached wait timeout (3 min). Proceeding with items collected so far.")
+                        break
+
+                    elements = await page.query_selector_all(FAVORITES_ITEM_SELECTOR)
+                    if not elements:
+                        elements = await page.query_selector_all(FAVORITES_LIST_FALLBACK_SELECTOR)
+
+                    new_raw_on_pass = 0
+                    for el in elements:
                         try:
                             href = await el.get_attribute("href")
-                            if href and "/video/" in href:
-                                full_url = f"https://www.tiktok.com{href}" if href.startswith("/") else href
-                                clean_url = full_url.split('?')[0]
-                                if clean_url not in urls:
-                                    urls.add(clean_url)
-                                    print(f"[+] Found ({len(urls)}/{count}): {clean_url}")
-                                    if len(urls) >= count: break
-                        except:
+                        except Exception:
                             continue
-                
-                if len(urls) >= count:
-                    break
-                
-                if not urls:
-                    if int(elapsed) % 15 == 0:
-                        print(f"[?] Still looking... Current URL: {page.url}")
-                        print("[?] Make sure you are on the 'All favorites' tab. Try scrolling down.")
-                    await asyncio.sleep(2)
-                else:
-                    # Scroll to load more
-                    print(f"[*] Scrolling to load more favorites... (Current: {len(urls)}/{count})")
+                        if not href or not any(m in href for m in SUPPORTED_PATH_MARKERS):
+                            continue
+
+                        full_url = f"https://www.tiktok.com{href}" if href.startswith("/") else href
+                        clean_url = full_url.split("?")[0]
+
+                        if clean_url not in seen_all:
+                            seen_all.add(clean_url)
+                            new_raw_on_pass += 1
+
+                        if clean_url not in collected_set and self._matches_media_type(clean_url, media_type):
+                            collected_set.add(clean_url)
+                            collected.append(clean_url)
+                            kind = "photo" if is_photo_url(clean_url) else "video"
+                            print(f"  [+] ({len(collected)}/{count}) [{kind}] {clean_url}")
+                            if len(collected) >= count:
+                                break
+
+                    if len(collected) >= count:
+                        break
+
+                    if not seen_all:
+                        if elapsed - last_status_time >= 15:
+                            last_status_time = elapsed
+                            print("[?] Waiting for Favorites items to appear... Ensure you are logged in and on the Favorites tab.")
+                        await asyncio.sleep(2)
+                        continue
+
+                    if new_raw_on_pass == 0:
+                        idle_scrolls += 1
+                        if idle_scrolls >= max_idle_scrolls:
+                            print("[*] Reached the end of the Favorites list.")
+                            break
+                    else:
+                        idle_scrolls = 0
+
                     await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
-                    await asyncio.sleep(4)
-                
-                if elapsed > timeout_limit:
-                    print("[-] Timeout: Reached limit.")
-                    break
+                    await asyncio.sleep(3)
+            except Exception as e:
+                print(f"[!] Browser stopped while scanning ({e}). Using {len(collected)} items collected so far.")
+            finally:
+                try:
+                    cookies = await context.cookies()
+                    self.save_cookies_netscape(cookies)
+                except Exception:
+                    pass
+                try:
+                    await context.close()
+                except Exception:
+                    pass
 
-            print(f"[#] Total collected: {len(urls)}")
-            
-            # Before closing context, enrich photo/item links by extracting direct image URLs
-            results = []
-            for u in list(urls)[:count]:
-                # If link looks like a photo or item (carousel), open it and gather image srcs
-                if "/photo/" in u or "/item/" in u:
-                    try:
-                        print(f"[*] Opening photo/item page to extract images: {u}")
-                        await page.goto(u)
-                        await asyncio.sleep(1)
-                        img_els = await page.query_selector_all('img')
-                        img_urls = set()
-                        for img in img_els:
-                            src = await img.get_attribute('src')
-                            if not src:
-                                src = await img.get_attribute('data-src')
-                            if not src:
-                                srcset = await img.get_attribute('srcset')
-                                if srcset:
-                                    # pick first URL in srcset
-                                    src = srcset.split(',')[0].strip().split(' ')[0]
-                            if src and not src.startswith('data:'):
-                                clean = src.split('?')[0]
-                                if clean.startswith('//'):
-                                    clean = 'https:' + clean
-                                img_urls.add(clean)
-                        if img_urls:
-                            results.append({'type':'photo', 'page_url': u, 'images': list(img_urls)})
-                            print(f"[+] Extracted {len(img_urls)} images from {u}")
-                        else:
-                            # fallback to returning the page URL for yt-dlp to try
-                            results.append(u)
-                    except Exception as e:
-                        print(f"[-] Failed to extract images from {u}: {e}")
-                        results.append(u)
-                else:
-                    results.append(u)
-
-            # Extract cookies for yt-dlp
-            cookies = await context.cookies()
-            self.save_cookies_netscape(cookies)
-
-            await context.close()
-            return results
+        print(f"[*] Collected {len(collected)} favorite item(s).")
+        return collected[:count]
 
     def save_cookies_netscape(self, cookies):
-        """Saves cookies in Netscape format for yt-dlp."""
-        with open("tiktok_cookies.txt", "w", encoding="utf-8") as f:
+        """Save Playwright cookies in Netscape format for yt-dlp."""
+        with open(self.cookies_path, "w", encoding="utf-8") as f:
             f.write("# Netscape HTTP Cookie File\n")
             f.write("# http://curl.haxx.se/rfc/cookie_spec.html\n")
             f.write("# This is a generated file!  Do not edit.\n\n")
-            
+
             for cookie in cookies:
-                # domain, inclusion, path, secure, expiration, name, value
-                domain = cookie['domain']
+                domain = cookie["domain"]
                 flag = "TRUE" if domain.startswith(".") else "FALSE"
-                path = cookie['path']
-                secure = "TRUE" if cookie['secure'] else "FALSE"
-                expiry = int(cookie.get('expires', 0))
+                path = cookie["path"]
+                secure = "TRUE" if cookie["secure"] else "FALSE"
+                expiry = int(cookie.get("expires", 0))
                 if expiry <= 0:
                     expiry = 2147483647
-                name = cookie['name']
-                value = cookie['value']
-                
+                name = cookie["name"]
+                value = cookie["value"]
+
                 f.write(f"{domain}\t{flag}\t{path}\t{secure}\t{expiry}\t{name}\t{value}\n")
-        print("[*] Cookies saved to tiktok_cookies.txt for yt-dlp.")
+        print(f"[*] Session cookies saved to {self.cookies_path}.")

@@ -1,6 +1,5 @@
-yt-dlp
+yt-dlp>=2026.12.6
 playwright
 python-dotenv
-asyncio
 requests
-curl-cffi
+curl-cffi>=0.17.0

@@ -1,226 +1,444 @@
 import os
-import asyncio
-import yt_dlp
-from yt_dlp.networking.impersonate import ImpersonateTarget
+from urllib.parse import urlparse
+
 import requests
-from src.scraper import TikTokScraper
-from src.utils import sanitize_filename
+import yt_dlp
 from dotenv import load_dotenv
+from yt_dlp.networking.impersonate import ImpersonateTarget
+
+from src.scraper import TikTokScraper
+from src.utils import (
+    extract_tiktok_id_and_author,
+    is_photo_url,
+    normalize_nickname,
+    sanitize_filename,
+    to_video_url,
+)
 
 load_dotenv()
 
-class TikTokDownloader:
-    def __init__(self, nickname):
-        self.nickname = nickname
-        self.browser = os.getenv("BROWSER_FOR_COOKIES", "chrome")
-        self.download_path = "downloads"
+CONTENT_TYPE_EXT = {
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+}
 
-    async def get_favorite_urls(self, count=100):
-        """Fetches favorite URLs (videos and photo posts) using Playwright Scraper."""
-        scraper = TikTokScraper(self.nickname)
-        return await scraper.get_favorite_urls(count=count)
+
+class _YdlLogger:
+    """Quiet logger that records yt-dlp errors without flooding the console."""
+
+    def __init__(self):
+        self.last_error = ""
+
+    def debug(self, msg):
+        pass
+
+    def warning(self, msg):
+        pass
+
+    def error(self, msg):
+        self.last_error = str(msg)
+
+
+def _guess_image_ext(url, content_type=None):
+    """Determine an image file extension from URL path or Content-Type header."""
+    if content_type:
+        ct = content_type.split(";")[0].strip().lower()
+        if ct in CONTENT_TYPE_EXT:
+            return CONTENT_TYPE_EXT[ct]
+    path = urlparse(url).path
+    ext = os.path.splitext(path)[1].lower()
+    if ext in (".jpg", ".jpeg", ".png", ".webp", ".gif"):
+        return ".jpg" if ext == ".jpeg" else ext
+    return ".jpg"
+
+
+class TikTokDownloader:
+    def __init__(
+        self,
+        nickname,
+        download_path="downloads",
+        cookies_path="tiktok_cookies.txt",
+        overwrite=False,
+        verbose=False,
+        with_photo_audio=False,
+    ):
+        self.nickname = normalize_nickname(nickname)
+        self.browser = os.getenv("BROWSER_FOR_COOKIES", "chrome")
+        self.download_path = download_path
+        self.cookies_path = cookies_path
+        self.overwrite = overwrite
+        self.verbose = verbose
+        self.with_photo_audio = with_photo_audio
+
+    async def get_favorite_urls(self, count=100, media_type="all"):
+        """Fetch favorite URLs (videos and photo posts) using Playwright Scraper."""
+        scraper = TikTokScraper(self.nickname, cookies_path=self.cookies_path)
+        return await scraper.get_favorite_urls(count=count, media_type=media_type)
+
+    def _build_ydl_opts(self, use_cookies=False, audio_only=False):
+        opts = {
+            "format": "bestaudio/best" if audio_only else "bestvideo+bestaudio/best",
+            "outtmpl": f"{self.download_path}/%(uploader)s/%(title)s.%(ext)s",
+            "trim_file_name": 120,
+            "overwrites": self.overwrite,
+            "quiet": not self.verbose,
+            "no_warnings": not self.verbose,
+            "ignoreerrors": False,
+            "impersonate": ImpersonateTarget.from_str("chrome"),
+        }
+        if not self.verbose:
+            opts["logger"] = _YdlLogger()
+        if use_cookies and os.path.exists(self.cookies_path):
+            opts["cookiefile"] = self.cookies_path
+        return opts
+
+    def _get_ydl_clients(self, audio_only=False):
+        """Yield (label, YoutubeDL) instances, preferring cookies when available."""
+        clients = []
+        if os.path.exists(self.cookies_path):
+            clients.append(("with cookies", yt_dlp.YoutubeDL(self._build_ydl_opts(use_cookies=True, audio_only=audio_only))))
+        clients.append(("without cookies", yt_dlp.YoutubeDL(self._build_ydl_opts(use_cookies=False, audio_only=audio_only))))
+        return clients
+
+    def _download_image_candidates(self, url_candidates, out_dir, base_name):
+        """Download the first working candidate URL into out_dir, returning ('saved'|'skipped'|'failed', dest)."""
+        if isinstance(url_candidates, str):
+            url_candidates = [url_candidates]
+        url_candidates = [u for u in url_candidates if u]
+        if not url_candidates:
+            return "failed", None
+
+        os.makedirs(out_dir, exist_ok=True)
+        initial_ext = _guess_image_ext(url_candidates[0])
+        initial_dest = os.path.join(out_dir, f"{base_name}{initial_ext}")
+
+        if not self.overwrite and os.path.exists(initial_dest) and os.path.getsize(initial_dest) > 0:
+            return "skipped", initial_dest
+
+        for img_url in url_candidates:
+            try:
+                with requests.get(
+                    img_url,
+                    stream=True,
+                    timeout=30,
+                    headers={"Referer": "https://www.tiktok.com/"},
+                ) as resp:
+                    resp.raise_for_status()
+                    ext = _guess_image_ext(img_url, resp.headers.get("content-type"))
+                    dest = os.path.join(out_dir, f"{base_name}{ext}")
+                    if not self.overwrite and os.path.exists(dest) and os.path.getsize(dest) > 0:
+                        return "skipped", dest
+                    with open(dest, "wb") as f:
+                        for chunk in resp.iter_content(8192):
+                            if chunk:
+                                f.write(chunk)
+                    return "saved", dest
+            except Exception:
+                continue
+
+        return "failed", None
+
+    def _download_images_from_list(self, image_entries, out_dir, title, post_id=None):
+        """Download a sequence of image URLs (or urlList mirrors) to out_dir."""
+        safe_title = sanitize_filename(title, max_length=60, default="photo")
+        prefix = f"{safe_title}_{post_id}" if post_id else safe_title
+
+        saved = 0
+        skipped = 0
+        failed = 0
+        for idx, entry in enumerate(image_entries, start=1):
+            base_name = f"{prefix}_{idx:02d}"
+            status, _ = self._download_image_candidates(entry, out_dir, base_name)
+            if status == "saved":
+                saved += 1
+            elif status == "skipped":
+                skipped += 1
+            else:
+                failed += 1
+        return saved, skipped, failed
 
     def _download_images_from_info(self, info, out_dir):
-        """Download image thumbnails found in yt-dlp info dict."""
+        """Download unique image thumbnails found in a yt-dlp info dict (preserving query signatures)."""
         thumbnails = info.get("thumbnails") or []
         if not thumbnails:
-            return False
+            return 0, 0, 0
 
-        title = info.get("title") or "untitled"
-        for i, thumb in enumerate(thumbnails, start=1):
+        seen_paths = set()
+        unique_urls = []
+        for thumb in thumbnails:
             img_url = thumb.get("url")
             if not img_url:
                 continue
-            img_url = img_url.split("?")[0]
-            ext = os.path.splitext(img_url)[1] or ".jpg"
-            filename = sanitize_filename(f"{title}_{i}{ext}")
-            dest = os.path.join(out_dir, filename)
+            path_key = urlparse(img_url).path
+            if path_key in seen_paths:
+                continue
+            seen_paths.add(path_key)
+            unique_urls.append(img_url)
+
+        title = info.get("title") or "photo"
+        post_id = info.get("id")
+        return self._download_images_from_list(unique_urls, out_dir, title, post_id=post_id)
+
+    def _extract_web_data_for_photo(self, url, clients):
+        """Use yt-dlp's TikTok extractor to retrieve raw itemStruct (with imagePost) for a photo URL."""
+        author_hint, post_id = extract_tiktok_id_and_author(url)
+        video_url = to_video_url(url)
+        if not post_id:
+            return None, author_hint, None
+
+        for _, ydl in clients:
             try:
-                with requests.get(img_url, stream=True, timeout=30) as r:
-                    r.raise_for_status()
-                    with open(dest, "wb") as f:
-                        for chunk in r.iter_content(8192):
-                            f.write(chunk)
-                print(f"[+] Saved image: {dest}")
+                ie = ydl.get_info_extractor("TikTok")
+                if hasattr(ie, "_extract_web_data_and_status"):
+                    video_data, _ = ie._extract_web_data_and_status(video_url, post_id)
+                    if video_data:
+                        return video_data, author_hint, post_id
+            except Exception:
+                continue
+        return None, author_hint, post_id
+
+    def _extract_info_with_fallback(self, url, clients):
+        """Try extracting yt-dlp info across available clients, returning (ydl, info, last_error)."""
+        last_err = ""
+        for _, ydl in clients:
+            try:
+                info = ydl.extract_info(url, download=False)
+                if info:
+                    return ydl, info, ""
             except Exception as e:
-                print(f"[-] Failed to download image {img_url}: {e}")
-        return True
+                last_err = str(e)
+        return None, None, last_err
+
+    def _handle_photo_post(self, url, clients):
+        """Download all carousel images for a TikTok /photo/ or /item/ post."""
+        video_data, author_hint, post_id = self._extract_web_data_for_photo(url, clients)
+        video_url = to_video_url(url)
+
+        if video_data:
+            uploader = (video_data.get("author") or {}).get("uniqueId") or author_hint or "unknown"
+            title = video_data.get("desc") or f"photo_{post_id}"
+            image_items = (video_data.get("imagePost") or {}).get("images") or []
+            url_lists = [
+                (img.get("imageURL") or {}).get("urlList") or []
+                for img in image_items
+                if (img.get("imageURL") or {}).get("urlList")
+            ]
+            if url_lists:
+                folder_name = sanitize_filename(uploader, default="unknown")
+                out_dir = os.path.join(self.download_path, folder_name)
+                saved, skipped, failed = self._download_images_from_list(
+                    url_lists, out_dir, title, post_id=post_id
+                )
+                if self.with_photo_audio:
+                    self._download_photo_audio(video_url)
+                return saved, skipped, failed, folder_name, ""
+
+        # Fallback: extract via yt-dlp info on the /video/ URL and save thumbnails
+        ydl, info, err = self._extract_info_with_fallback(video_url, clients)
+        if info:
+            uploader = info.get("uploader") or author_hint or "unknown"
+            folder_name = sanitize_filename(uploader, default="unknown")
+            out_dir = os.path.join(self.download_path, folder_name)
+            saved, skipped, failed = self._download_images_from_info(info, out_dir)
+            if self.with_photo_audio and ydl is not None:
+                self._download_photo_audio(video_url)
+            return saved, skipped, failed, folder_name, ""
+
+        return 0, 0, 1, None, err or "Could not extract photo post data"
+
+    def _download_photo_audio(self, video_url):
+        """Optionally download the background audio track for a photo post."""
+        for _, ydl in self._get_ydl_clients(audio_only=True):
+            try:
+                ydl.download([video_url])
+                return True
+            except Exception:
+                continue
+        return False
+
+    def _handle_dict_photo_item(self, item):
+        """Handle legacy/pre-scraped dict photo items."""
+        page_url = item.get("page_url") or ""
+        images = item.get("images") or []
+        author_hint, post_id = extract_tiktok_id_and_author(page_url)
+        uploader = item.get("uploader") or author_hint or "unknown"
+        title = item.get("title") or f"photo_{post_id or 'post'}"
+        folder_name = sanitize_filename(uploader, default="unknown")
+        out_dir = os.path.join(self.download_path, folder_name)
+
+        if images:
+            saved, skipped, failed = self._download_images_from_list(
+                images, out_dir, title, post_id=post_id
+            )
+            return saved, skipped, failed, folder_name, ""
+        return 0, 0, 1, None, "No images provided in photo item"
+
+    @staticmethod
+    def _tally_photo_outcome(label_url, saved, skipped, failed, folder, err, downloaded_folders, failed_items):
+        """Log and tally the outcome of a photo/slideshow post download."""
+        if saved > 0:
+            if folder:
+                downloaded_folders.add(folder)
+            note = f", {skipped} skipped" if skipped else ""
+            print(f"  [OK] Saved {saved} image(s){note}")
+            return 1, 0
+        if skipped > 0 and failed == 0:
+            if folder:
+                downloaded_folders.add(folder)
+            print(f"  [SKIP] Already downloaded ({skipped} image(s))")
+            return 0, 1
+        reason = err or "Could not extract or download photo post"
+        failed_items.append((label_url, reason))
+        print(f"  [ERR] Failed: {reason}")
+        return 0, 0
 
     def download_videos(self, urls):
-        """Downloads videos and photo posts from a list of URLs using yt-dlp and fallback image download."""
+        """Download videos and photo posts from a list of URLs (or photo item dicts)."""
         if not urls:
             print("[-] No URLs to download.")
-            return
+            return {"downloaded": 0, "skipped": 0, "failed": 0}
 
-        if not os.path.exists(self.download_path):
-            os.makedirs(self.download_path, exist_ok=True)
+        os.makedirs(self.download_path, exist_ok=True)
+        clients = self._get_ydl_clients()
 
-        ydl_opts_no_cookies = {
-            'format': 'bestvideo+bestaudio/best',
-            'outtmpl': f'{self.download_path}/%(uploader)s/%(title)s.%(ext)s',
-            'quiet': False,
-            'no_warnings': False,
-            'ignoreerrors': True,
-            # allow yt-dlp to extract info without immediately failing on thumbnails-only posts
-            'skip_download': False,
-            'impersonate': ImpersonateTarget.from_str('chrome'),
-        }
-
-        ydl_opts_with_cookies = ydl_opts_no_cookies.copy()
-        ydl_opts_with_cookies['cookiefile'] = 'tiktok_cookies.txt'
-
-        successful_count = 0
+        downloaded_count = 0
+        skipped_count = 0
+        failed_items = []
         downloaded_folders = set()
+        total = len(urls)
 
-        print(f"[*] Starting processing of {len(urls)} items (videos and photos)...")
-        with yt_dlp.YoutubeDL(ydl_opts_no_cookies) as ydl, yt_dlp.YoutubeDL(ydl_opts_with_cookies) as ydl_cookies:
-            for url in urls:
-                info = None
-                active_ydl = ydl
-                
-                # Attempt to extract info without cookies first
-                try:
-                    info = ydl.extract_info(url, download=False)
-                except Exception as e:
-                    print(f"[-] yt-dlp failed to extract info without cookies for {url}: {e}")
-                    info = None
+        print(f"[*] Processing {total} item(s)...")
 
-                # Fallback to cookies if first attempt failed
-                if info is None:
-                    print(f"[*] Retrying extraction with cookies for {url}...")
-                    try:
-                        info = ydl_cookies.extract_info(url, download=False)
-                        active_ydl = ydl_cookies
-                    except Exception as e:
-                        print(f"[-] yt-dlp failed to extract info with cookies for {url}: {e}")
-                        info = None
-
-                # Fallback directly to download if extraction completely failed
-                if info is None:
-                    # attempt to download via yt-dlp directly as a fallback
-                    print(f"[-] Failed to extract info for {url}, attempting direct download...")
-                    uploader = 'unknown'
-                    try:
-                        parts = url.split('/')
-                        for p in parts:
-                            if p.startswith('@'):
-                                uploader = p[1:]
-                                break
-                    except Exception:
-                        pass
-                    
-                    download_success = False
-                    try:
-                        if ydl.download([url]) == 0:
-                            download_success = True
-                    except Exception as e2:
-                        print(f"[-] Direct download without cookies failed for {url}: {e2}. Trying with cookies...")
-                        try:
-                            if ydl_cookies.download([url]) == 0:
-                                download_success = True
-                        except Exception as e3:
-                            print(f"[-] Direct download with cookies also failed for {url}: {e3}")
-                    
-                    if download_success:
-                        successful_count += 1
-                        downloaded_folders.add(sanitize_filename(uploader))
+        try:
+            for idx, item in enumerate(urls, start=1):
+                if isinstance(item, dict) and item.get("type") == "photo":
+                    page_url = item.get("page_url") or f"photo_item_{idx}"
+                    print(f"[{idx}/{total}] [PHOTO] {page_url}")
+                    saved, skipped, failed, folder, err = self._handle_dict_photo_item(item)
+                    dl_inc, sk_inc = self._tally_photo_outcome(
+                        page_url, saved, skipped, failed, folder, err, downloaded_folders, failed_items
+                    )
+                    downloaded_count += dl_inc
+                    skipped_count += sk_inc
                     continue
 
-                # If the scraper returned a dict describing a photo/item post, handle directly
-                if isinstance(url, dict) and url.get('type') == 'photo':
-                    page_url = url.get('page_url')
-                    images = url.get('images') or []
-                    uploader = 'unknown'
-                    # Try to infer uploader from the page_url: https://www.tiktok.com/@username/...
-                    try:
-                        parts = page_url.split('/')
-                        for p in parts:
-                            if p.startswith('@'):
-                                uploader = p[1:]
-                                break
-                    except Exception:
-                        pass
-                    out_dir = os.path.join(self.download_path, sanitize_filename(uploader))
-                    os.makedirs(out_dir, exist_ok=True)
-                    if images:
-                        print(f"[*] Downloading {len(images)} images from photo post: {page_url}")
-                        saved_any = False
-                        for i, img_url in enumerate(images, start=1):
-                            try:
-                                ext = os.path.splitext(img_url)[1] or '.jpg'
-                                filename = sanitize_filename(f"photo_{i}{ext}")
-                                dest = os.path.join(out_dir, filename)
-                                with requests.get(img_url, stream=True, timeout=30) as r:
-                                    r.raise_for_status()
-                                    with open(dest, 'wb') as f:
-                                        for chunk in r.iter_content(8192):
-                                            f.write(chunk)
-                                print(f"[+] Saved image: {dest}")
-                                saved_any = True
-                            except Exception as e:
-                                print(f"[-] Failed to download image {img_url}: {e}")
-                        if saved_any:
-                            successful_count += 1
-                            downloaded_folders.add(sanitize_filename(uploader))
-                        continue
-                    else:
-                        print(f"[-] No direct images found for {page_url}, falling back to yt-dlp")
-                        try:
-                            if active_ydl.download([page_url]) == 0:
-                                successful_count += 1
-                                downloaded_folders.add(sanitize_filename(uploader))
-                        except Exception as e:
-                            print(f"[-] yt-dlp fallback failed for {page_url}: {e}")
-                        continue
-
-                # Prepare output directory based on uploader
-                uploader = info.get('uploader') or 'unknown'
-                out_dir = os.path.join(self.download_path, sanitize_filename(uploader))
-                os.makedirs(out_dir, exist_ok=True)
-
-                # If the extracted info has thumbnails but no video formats, treat as photo/collage post
-                formats = info.get('formats') or []
-                if (not formats or all((f.get('vcodec') in (None, 'none') for f in formats))) and info.get('thumbnails'):
-                    print(f"[*] Detected photo post: {url}. Downloading images...")
-                    downloaded = self._download_images_from_info(info, out_dir)
-                    if downloaded:
-                        successful_count += 1
-                        downloaded_folders.add(sanitize_filename(uploader))
-                    else:
-                        print(f"[-] No image thumbnails found for {url}. Trying yt-dlp download as fallback.")
-                        try:
-                            if active_ydl.download([url]) == 0:
-                                successful_count += 1
-                                downloaded_folders.add(sanitize_filename(uploader))
-                        except Exception as e:
-                            print(f"[-] yt-dlp failed for {url}: {e}")
+                url = str(item)
+                if is_photo_url(url):
+                    print(f"[{idx}/{total}] [PHOTO] {url}")
+                    saved, skipped, failed, folder, err = self._handle_photo_post(url, clients)
+                    dl_inc, sk_inc = self._tally_photo_outcome(
+                        url, saved, skipped, failed, folder, err, downloaded_folders, failed_items
+                    )
+                    downloaded_count += dl_inc
+                    skipped_count += sk_inc
                     continue
 
-                # Otherwise, treat as a regular video post and download with yt-dlp
+                # Regular video URL (or slideshow hosted under /video/)
+                print(f"[{idx}/{total}] [VIDEO] {url}")
+                ydl, info, err = self._extract_info_with_fallback(url, clients)
+                if not info or ydl is None:
+                    failed_items.append((url, err or "Extraction failed"))
+                    print(f"  [ERR] Could not extract video info: {err}")
+                    continue
+
+                uploader = info.get("uploader") or "unknown"
+                formats = info.get("formats") or []
+                has_video_stream = any(f.get("vcodec") not in (None, "none") for f in formats)
+
+                # If /video/ URL actually has no video stream (photo slideshow), download images
+                if not has_video_stream:
+                    video_data, _, post_id = self._extract_web_data_for_photo(url, clients)
+                    folder_name = sanitize_filename(uploader, default="unknown")
+                    out_dir = os.path.join(self.download_path, folder_name)
+                    image_items = ((video_data or {}).get("imagePost") or {}).get("images") or []
+                    if image_items:
+                        url_lists = [
+                            (img.get("imageURL") or {}).get("urlList") or []
+                            for img in image_items
+                            if (img.get("imageURL") or {}).get("urlList")
+                        ]
+                        saved, skipped, failed = self._download_images_from_list(
+                            url_lists, out_dir, info.get("title") or "photo", post_id=post_id
+                        )
+                    else:
+                        saved, skipped, failed = self._download_images_from_info(info, out_dir)
+
+                    dl_inc, sk_inc = self._tally_photo_outcome(
+                        url, saved, skipped, failed, folder_name,
+                        "No video or image streams found", downloaded_folders, failed_items
+                    )
+                    downloaded_count += dl_inc
+                    skipped_count += sk_inc
+                    continue
+
+                expected_path = ydl.prepare_filename(info)
+                already_exists = (
+                    not self.overwrite
+                    and os.path.exists(expected_path)
+                    and os.path.getsize(expected_path) > 0
+                )
+                if already_exists:
+                    skipped_count += 1
+                    downloaded_folders.add(os.path.basename(os.path.dirname(expected_path)))
+                    print(f"  [SKIP] Already exists: {os.path.basename(expected_path)}")
+                    continue
+
                 try:
-                    print(f"[*] Downloading video with yt-dlp: {url}")
-                    if active_ydl.download([url]) == 0:
-                        successful_count += 1
-                        downloaded_folders.add(sanitize_filename(uploader))
+                    ydl.process_ie_result(info, download=True)
+                    downloaded_count += 1
+                    downloaded_folders.add(os.path.basename(os.path.dirname(expected_path)))
+                    print(f"  [OK] Saved: {os.path.basename(expected_path)}")
                 except Exception as e:
-                    print(f"[-] yt-dlp failed to download {url}: {e}")
+                    failed_items.append((url, str(e)))
+                    print(f"  [ERR] Download failed: {e}")
+        finally:
+            for _, client in clients:
+                try:
+                    client.close()
+                except Exception:
+                    pass
 
         print("\n===================================")
-        print("[+] Processing complete.")
-        print(f"[+] Total successfully downloaded: {successful_count}")
+        print(f"[+] Done! Downloaded: {downloaded_count} | Skipped: {skipped_count} | Failed: {len(failed_items)}")
+        print(f"[+] Saved to: {os.path.abspath(self.download_path)}")
         if downloaded_folders:
-            print("[+] Downloaded folders (users):")
+            print("[+] Creator folders touched:")
             for folder in sorted(downloaded_folders):
-                print(f"  - {folder}")
-        else:
-            print("[-] No folders were created/downloaded.")
+                print(f"    - {folder}")
+        if failed_items:
+            print("[!] Failed items:")
+            for failed_url, reason in failed_items:
+                print(f"    - {failed_url}: {reason}")
         print("===================================")
 
+        return {
+            "downloaded": downloaded_count,
+            "skipped": skipped_count,
+            "failed": len(failed_items),
+        }
 
-async def run_downloader(nickname, count=100):
-    downloader = TikTokDownloader(nickname)
-    urls = await downloader.get_favorite_urls(count=count)
+
+async def run_downloader(
+    nickname,
+    count=100,
+    output_dir="downloads",
+    media_type="all",
+    with_photo_audio=False,
+    overwrite=False,
+    verbose=False,
+):
+    downloader = TikTokDownloader(
+        nickname=nickname,
+        download_path=output_dir,
+        overwrite=overwrite,
+        verbose=verbose,
+        with_photo_audio=with_photo_audio,
+    )
+    urls = await downloader.get_favorite_urls(count=count, media_type=media_type)
     if urls:
-        downloader.download_videos(urls)
-    else:
-        print("[-] Could not retrieve favorite URLs. Check your login in the browser window.")
+        return downloader.download_videos(urls)
+    print("[-] Could not find any favorite items. Make sure you are logged in and on the Favorites tab.")
+    return {"downloaded": 0, "skipped": 0, "failed": 0}
