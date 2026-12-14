@@ -10,6 +10,7 @@ import requests
 import yt_dlp
 from dotenv import load_dotenv
 from yt_dlp.networking.impersonate import ImpersonateTarget
+from yt_dlp.utils import sanitize_filename as ydl_sanitize_filename
 
 from src.scraper import TikTokScraper
 from src.utils import (
@@ -30,8 +31,9 @@ CONTENT_TYPE_EXT = {
     "image/gif": ".gif",
 }
 
+_IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".gif")
 _PHOTO_FILE_ID_RE = re.compile(r"_(\d{15,22})_\d+\.(?:jpg|jpeg|png|webp|gif)$", re.IGNORECASE)
-_VIDEO_FILE_ID_RE = re.compile(r"#(\d{15,22})\.[^.]+$")
+_VIDEO_FILE_ID_RE = re.compile(r"[#_\[](\d{15,22})\]?\.[^.]+$")
 
 
 class _YdlLogger:
@@ -165,6 +167,8 @@ class TikTokDownloader:
             parts = rel.replace("\\", "/").split("/")
             if len(parts) > 1:
                 folders.add(parts[0])
+        if self.with_photo_audio and all(rel.lower().endswith(_IMAGE_EXTS) for rel in rel_paths):
+            return None
         return folders
 
     def _record_downloaded(self, post_id, file_paths):
@@ -177,6 +181,81 @@ class TikTokDownloader:
         with self._index_lock:
             self._downloaded_index[str(post_id)] = rel_paths
             self._index_dirty = True
+
+    def _append_downloaded_file(self, post_id, file_path):
+        """Append an additional file path (e.g. photo audio) to post_id's index entry."""
+        if not post_id or not file_path:
+            return
+        rel_path = os.path.relpath(file_path, self.download_path)
+        with self._index_lock:
+            existing = self._downloaded_index.setdefault(str(post_id), [])
+            if rel_path not in existing:
+                existing.append(rel_path)
+                self._index_dirty = True
+
+    @staticmethod
+    def _sanitize_folder_name(uploader, default="unknown"):
+        """Sanitize a creator folder name consistently with yt-dlp's %(uploader)s."""
+        if not uploader:
+            return default
+        cleaned = ydl_sanitize_filename(str(uploader)).lstrip(" ").rstrip(" .")
+        if not cleaned or cleaned in (".", ".."):
+            return default
+        return cleaned
+
+    def _find_owner_post_id(self, full_path):
+        """Return the cached or filename-embedded post_id owning full_path, if known."""
+        rel_target = os.path.normcase(os.path.relpath(full_path, self.download_path))
+        with self._index_lock:
+            for pid, rel_paths in self._downloaded_index.items():
+                for rel in rel_paths:
+                    if os.path.normcase(rel) == rel_target:
+                        return str(pid)
+        match = _PHOTO_FILE_ID_RE.search(os.path.basename(full_path)) or _VIDEO_FILE_ID_RE.search(
+            os.path.basename(full_path)
+        )
+        return match.group(1) if match else None
+
+    def _find_existing_media_file(self, expected_path, post_id=None):
+        """
+        Check whether expected_path (or a trailing-dot/ID-tagged variant) already exists.
+        Returns ('match', path), ('collision', path) if claimed by another post_id, or ('none', None).
+        """
+        post_id_str = str(post_id) if post_id else None
+        if os.path.exists(expected_path) and os.path.getsize(expected_path) > 0:
+            owner_id = self._find_owner_post_id(expected_path)
+            if owner_id and post_id_str and owner_id != post_id_str:
+                return "collision", expected_path
+            return "match", expected_path
+
+        out_dir = os.path.dirname(expected_path)
+        if not out_dir or not os.path.isdir(out_dir):
+            return "none", None
+
+        expected_base = os.path.basename(expected_path)
+        exp_stem, exp_ext = os.path.splitext(expected_base)
+        exp_stem_norm = exp_stem.rstrip(".")
+        exp_ext_lower = exp_ext.lower()
+
+        id_markers = (f"#{post_id_str}.", f"_{post_id_str}.", f"[{post_id_str}].") if post_id_str else ()
+
+        for fname in sorted(os.listdir(out_dir)):
+            if fname.startswith("."):
+                continue
+            full_path = os.path.join(out_dir, fname)
+            if not os.path.isfile(full_path) or os.path.getsize(full_path) <= 0:
+                continue
+            if id_markers and any(marker in fname for marker in id_markers):
+                if os.path.splitext(fname)[1].lower() == exp_ext_lower:
+                    return "match", full_path
+            f_stem, f_ext = os.path.splitext(fname)
+            if f_ext.lower() == exp_ext_lower and f_stem.rstrip(".") == exp_stem_norm:
+                owner_id = self._find_owner_post_id(full_path)
+                if owner_id and post_id_str and owner_id != post_id_str:
+                    continue
+                return "match", full_path
+
+        return "none", None
 
     def _get_http_session(self):
         session = getattr(self._thread_local, "http_session", None)
@@ -191,11 +270,16 @@ class TikTokDownloader:
         scraper = TikTokScraper(self.nickname, cookies_path=self.cookies_path)
         return await scraper.get_favorite_urls(count=count, media_type=media_type)
 
-    def _build_ydl_opts(self, use_cookies=False, audio_only=False):
+    def _build_ydl_opts(self, use_cookies=False, audio_only=False, out_dir=None):
+        if out_dir:
+            escaped_dir = out_dir.replace("%", "%%")
+            outtmpl = f"{escaped_dir}/%(title).100s.%(ext)s"
+        else:
+            escaped_base = self.download_path.replace("%", "%%")
+            outtmpl = f"{escaped_base}/%(uploader)s/%(title).100s.%(ext)s"
         opts = {
             "format": "bestaudio/best" if audio_only else "bestvideo+bestaudio/best",
-            "outtmpl": f"{self.download_path}/%(uploader)s/%(title)s.%(ext)s",
-            "trim_file_name": 120,
+            "outtmpl": outtmpl,
             "overwrites": self.overwrite,
             "retries": 3,
             "extractor_retries": 3,
@@ -226,12 +310,22 @@ class TikTokDownloader:
             return False
         return False
 
-    def _get_ydl_clients(self, audio_only=False):
+    def _get_ydl_clients(self, audio_only=False, out_dir=None):
         """Return (label, YoutubeDL) instances, preferring cookies when available."""
         clients = []
         if os.path.exists(self.cookies_path):
-            clients.append(("with cookies", yt_dlp.YoutubeDL(self._build_ydl_opts(use_cookies=True, audio_only=audio_only))))
-        clients.append(("without cookies", yt_dlp.YoutubeDL(self._build_ydl_opts(use_cookies=False, audio_only=audio_only))))
+            clients.append(
+                (
+                    "with cookies",
+                    yt_dlp.YoutubeDL(self._build_ydl_opts(use_cookies=True, audio_only=audio_only, out_dir=out_dir)),
+                )
+            )
+        clients.append(
+            (
+                "without cookies",
+                yt_dlp.YoutubeDL(self._build_ydl_opts(use_cookies=False, audio_only=audio_only, out_dir=out_dir)),
+            )
+        )
         return clients
 
     def _download_image_candidates(self, url_candidates, out_dir, base_name):
@@ -376,7 +470,7 @@ class TikTokDownloader:
         lowered = err_msg.lower()
         return "log in for access" in lowered or "requiring login" in lowered
 
-    def _extract_info_with_fallback(self, url, clients, extra_clients=None):
+    def _extract_info_with_fallback(self, url, clients, extra_clients=None, audio_only=False, out_dir=None):
         """Try extracting yt-dlp info across available clients with a fresh cookie retry."""
         cookie_err = ""
         last_err = ""
@@ -391,7 +485,9 @@ class TikTokDownloader:
                 if label == "with cookies":
                     cookie_err = err_str
                     time.sleep(1.5)
-                    fresh_ydl = yt_dlp.YoutubeDL(self._build_ydl_opts(use_cookies=True))
+                    fresh_ydl = yt_dlp.YoutubeDL(
+                        self._build_ydl_opts(use_cookies=True, audio_only=audio_only, out_dir=out_dir)
+                    )
                     try:
                         info = fresh_ydl.extract_info(url, download=False)
                         if info:
@@ -426,41 +522,73 @@ class TikTokDownloader:
                 if (img.get("imageURL") or {}).get("urlList")
             ]
             if url_lists:
-                folder_name = sanitize_filename(uploader, default="unknown")
+                folder_name = self._sanitize_folder_name(uploader, default="unknown")
                 out_dir = os.path.join(self.download_path, folder_name)
                 saved, skipped, failed = self._download_images_from_list(
                     url_lists, out_dir, title, post_id=post_id
                 )
                 if self.with_photo_audio:
-                    self._download_photo_audio(video_url)
+                    audio_path = self._download_photo_audio(video_url, out_dir=out_dir, post_id=post_id)
+                    if audio_path:
+                        self._append_downloaded_file(post_id, audio_path)
                 return saved, skipped, failed, folder_name, ""
 
         # Fallback: extract via yt-dlp info on the /video/ URL and save thumbnails
         ydl, info, err = self._extract_info_with_fallback(video_url, clients, extra_clients=extra_clients)
         if info:
             uploader = info.get("uploader") or author_hint or "unknown"
-            folder_name = sanitize_filename(uploader, default="unknown")
+            folder_name = self._sanitize_folder_name(uploader, default="unknown")
             out_dir = os.path.join(self.download_path, folder_name)
             saved, skipped, failed = self._download_images_from_info(info, out_dir)
             if self.with_photo_audio and ydl is not None:
-                self._download_photo_audio(video_url)
+                resolved_id = info.get("id") or post_id
+                audio_path = self._download_photo_audio(video_url, out_dir=out_dir, post_id=resolved_id)
+                if audio_path:
+                    self._append_downloaded_file(resolved_id, audio_path)
             return saved, skipped, failed, folder_name, ""
 
         return 0, 0, 1, None, err or "Could not extract photo post data"
 
-    def _download_photo_audio(self, video_url):
-        """Optionally download the background audio track for a photo post."""
-        clients = self._get_ydl_clients(audio_only=True)
+    def _download_photo_audio(self, video_url, out_dir=None, post_id=None):
+        """Optionally download the background audio track for a photo post into out_dir."""
+        clients = self._get_ydl_clients(audio_only=True, out_dir=out_dir)
+        extra_clients = []
         try:
-            for _, ydl in clients:
-                try:
-                    ydl.download([video_url])
-                    return True
-                except Exception:
-                    continue
-            return False
+            ydl, info, _ = self._extract_info_with_fallback(
+                video_url,
+                clients,
+                extra_clients=extra_clients,
+                audio_only=True,
+                out_dir=out_dir,
+            )
+            if not info or ydl is None:
+                return None
+            resolved_id = info.get("id") or post_id
+            download_info = info
+            expected_path = ydl.prepare_filename(download_info)
+            if not self.overwrite:
+                status, existing_path = self._find_existing_media_file(expected_path, post_id=resolved_id)
+                if status == "match":
+                    return existing_path
+                if status == "collision" and resolved_id:
+                    download_info = dict(info)
+                    download_info["title"] = f"{info.get('title') or 'audio'} [{resolved_id}]"
+                    expected_path = ydl.prepare_filename(download_info)
+                    if os.path.exists(expected_path) and os.path.getsize(expected_path) > 0:
+                        return expected_path
+            ydl.process_ie_result(download_info, download=True)
+            if os.path.exists(expected_path) and os.path.getsize(expected_path) > 0:
+                return expected_path
+            return None
+        except Exception:
+            return None
         finally:
             for _, ydl in clients:
+                try:
+                    ydl.close()
+                except Exception:
+                    pass
+            for ydl in extra_clients:
                 try:
                     ydl.close()
                 except Exception:
@@ -473,7 +601,7 @@ class TikTokDownloader:
         author_hint, post_id = extract_tiktok_id_and_author(page_url)
         uploader = item.get("uploader") or author_hint or "unknown"
         title = item.get("title") or f"photo_{post_id or 'post'}"
-        folder_name = sanitize_filename(uploader, default="unknown")
+        folder_name = self._sanitize_folder_name(uploader, default="unknown")
         out_dir = os.path.join(self.download_path, folder_name)
 
         if images:
@@ -531,8 +659,9 @@ class TikTokDownloader:
 
         if not has_video_stream:
             video_data, _, web_post_id = self._extract_web_data_for_photo(url, clients)
-            folder_name = sanitize_filename(uploader, default="unknown")
+            folder_name = self._sanitize_folder_name(uploader, default="unknown")
             out_dir = os.path.join(self.download_path, folder_name)
+            photo_post_id = web_post_id or resolved_id
             image_items = ((video_data or {}).get("imagePost") or {}).get("images") or []
             if image_items:
                 url_lists = [
@@ -541,10 +670,15 @@ class TikTokDownloader:
                     if (img.get("imageURL") or {}).get("urlList")
                 ]
                 saved, skipped, failed = self._download_images_from_list(
-                    url_lists, out_dir, info.get("title") or "photo", post_id=web_post_id or resolved_id
+                    url_lists, out_dir, info.get("title") or "photo", post_id=photo_post_id
                 )
             else:
                 saved, skipped, failed = self._download_images_from_info(info, out_dir)
+
+            if self.with_photo_audio and (saved > 0 or skipped > 0):
+                audio_path = self._download_photo_audio(url, out_dir=out_dir, post_id=photo_post_id)
+                if audio_path:
+                    self._append_downloaded_file(photo_post_id, audio_path)
 
             _, dl_inc, sk_inc, out_folder, failed_pair, detail_line = self._format_photo_outcome(
                 url, saved, skipped, failed, folder_name, "No video or image streams found"
@@ -552,20 +686,30 @@ class TikTokDownloader:
             self._log(f"[{idx}/{total}] [PHOTO] {url}\n{detail_line}")
             return dl_inc, sk_inc, out_folder, failed_pair
 
-        expected_path = ydl.prepare_filename(info)
+        download_info = info
+        expected_path = ydl.prepare_filename(download_info)
         folder_name = os.path.basename(os.path.dirname(expected_path))
-        already_exists = (
-            not self.overwrite
-            and os.path.exists(expected_path)
-            and os.path.getsize(expected_path) > 0
-        )
-        if already_exists:
-            self._record_downloaded(resolved_id, [expected_path])
-            self._log(f"[{idx}/{total}] [VIDEO] {url}\n  [SKIP] Already exists: {os.path.basename(expected_path)}")
-            return 0, 1, folder_name, None
+        if not self.overwrite:
+            status, existing_path = self._find_existing_media_file(expected_path, post_id=resolved_id)
+            if status == "match":
+                self._record_downloaded(resolved_id, [existing_path])
+                self._log(
+                    f"[{idx}/{total}] [VIDEO] {url}\n  [SKIP] Already exists: {os.path.basename(existing_path)}"
+                )
+                return 0, 1, folder_name, None
+            if status == "collision" and resolved_id:
+                download_info = dict(info)
+                download_info["title"] = f"{info.get('title') or 'video'} [{resolved_id}]"
+                expected_path = ydl.prepare_filename(download_info)
+                if os.path.exists(expected_path) and os.path.getsize(expected_path) > 0:
+                    self._record_downloaded(resolved_id, [expected_path])
+                    self._log(
+                        f"[{idx}/{total}] [VIDEO] {url}\n  [SKIP] Already exists: {os.path.basename(expected_path)}"
+                    )
+                    return 0, 1, folder_name, None
 
         try:
-            ydl.process_ie_result(info, download=True)
+            ydl.process_ie_result(download_info, download=True)
             if os.path.exists(expected_path) and os.path.getsize(expected_path) > 0:
                 self._record_downloaded(resolved_id, [expected_path])
             self._log(f"[{idx}/{total}] [VIDEO] {url}\n  [OK] Saved: {os.path.basename(expected_path)}")

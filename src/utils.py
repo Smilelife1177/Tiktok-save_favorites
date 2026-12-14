@@ -9,11 +9,13 @@ def sanitize_filename(name, max_length=100, default="untitled"):
     cleaned = "".join(
         c for c in str(name) if c.isalpha() or c.isdigit() or c in " ._-()[]"
     )
-    # Collapse repeated whitespace and strip trailing dots/spaces (invalid on Windows)
-    cleaned = re.sub(r"\s+", " ", cleaned).strip(" .")
+    # Collapse repeated whitespace; strip leading spaces and trailing dots/spaces (invalid on Windows)
+    cleaned = re.sub(r"\s+", " ", cleaned).lstrip(" ").rstrip(" .")
     if max_length and len(cleaned) > max_length:
         cleaned = cleaned[:max_length].rstrip(" .")
-    return cleaned or default
+    if cleaned in ("", ".", ".."):
+        return default
+    return cleaned
 
 
 def normalize_nickname(raw):

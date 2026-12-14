@@ -278,6 +278,212 @@ class TestDownloader(unittest.TestCase):
             self.assertEqual(summary2, {"downloaded": 0, "skipped": 3, "failed": 0})
             mock_ydl_cls.assert_not_called()
 
+    def test_build_ydl_opts_avoids_trim_file_name_and_uses_out_dir(self):
+        dl = TikTokDownloader("smilelife17s", download_path="downloads")
+        opts = dl._build_ydl_opts()
+        self.assertNotIn("trim_file_name", opts)
+        self.assertEqual(opts["outtmpl"], "downloads/%(uploader)s/%(title).100s.%(ext)s")
+
+        audio_opts = dl._build_ydl_opts(audio_only=True, out_dir=os.path.join("downloads", ".suuizu"))
+        self.assertEqual(audio_opts["format"], "bestaudio/best")
+        self.assertTrue(audio_opts["outtmpl"].endswith("%(title).100s.%(ext)s"))
+        self.assertNotIn("%(uploader)s", audio_opts["outtmpl"])
+
+    @patch("src.downloader.requests.Session.get")
+    @patch("src.downloader.yt_dlp.YoutubeDL")
+    def test_photo_with_audio_for_leading_dot_creator_uses_same_folder(self, mock_ydl_cls, mock_get):
+        mock_get.return_value = _FakeResponse(b"photo-bytes", "image/jpeg")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            expected_audio = os.path.join(tmpdir, ".suuizu", "Ain't that real.mp3")
+
+            def make_ydl(opts=None, *args, **kwargs):
+                m = MagicMock()
+                mock_ie = MagicMock()
+                mock_ie._extract_web_data_and_status.return_value = (
+                    {
+                        "author": {"uniqueId": ".suuizu"},
+                        "desc": "Ain't that real?",
+                        "imagePost": {
+                            "images": [
+                                {"imageURL": {"urlList": ["https://cdn.example.com/1.jpeg?x-signature=1"]}},
+                            ]
+                        },
+                    },
+                    0,
+                )
+                m.get_info_extractor.return_value = mock_ie
+                m.extract_info.return_value = {
+                    "id": "7577710422711749910",
+                    "uploader": ".suuizu",
+                    "title": "Ain't that real",
+                    "ext": "mp3",
+                }
+                m.prepare_filename.return_value = expected_audio
+
+                def fake_proc(info, download=True):
+                    os.makedirs(os.path.dirname(expected_audio), exist_ok=True)
+                    with open(expected_audio, "wb") as f:
+                        f.write(b"mp3-bytes")
+
+                m.process_ie_result.side_effect = fake_proc
+                return m
+
+            mock_ydl_cls.side_effect = make_ydl
+
+            dl = TikTokDownloader(
+                "smilelife17s",
+                download_path=tmpdir,
+                cookies_path=os.path.join(tmpdir, "no.txt"),
+                with_photo_audio=True,
+            )
+            url = "https://www.tiktok.com/@.suuizu/photo/7577710422711749910"
+            summary = dl.download_videos([url])
+
+            self.assertEqual(summary, {"downloaded": 1, "skipped": 0, "failed": 0})
+            self.assertFalse(os.path.exists(os.path.join(tmpdir, "suuizu")))
+            self.assertTrue(os.path.exists(os.path.join(tmpdir, ".suuizu", "Aint that real_7577710422711749910_01.jpg")))
+            self.assertTrue(os.path.exists(expected_audio))
+
+            # Second run with_photo_audio=True skips from local index without touching YoutubeDL
+            mock_ydl_cls.reset_mock()
+            summary2 = dl.download_videos([url])
+            self.assertEqual(summary2, {"downloaded": 0, "skipped": 1, "failed": 0})
+            mock_ydl_cls.assert_not_called()
+
+    @patch("src.downloader.requests.Session.get")
+    @patch("src.downloader.yt_dlp.YoutubeDL")
+    def test_photo_rerun_with_photo_audio_downloads_missing_audio_only(self, mock_ydl_cls, mock_get):
+        mock_get.return_value = _FakeResponse(b"photo-bytes", "image/jpeg")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            expected_audio = os.path.join(tmpdir, ".suuizu", "Track.mp3")
+
+            def make_ydl(opts=None, *args, **kwargs):
+                m = MagicMock()
+                mock_ie = MagicMock()
+                mock_ie._extract_web_data_and_status.return_value = (
+                    {
+                        "author": {"uniqueId": ".suuizu"},
+                        "desc": "Post",
+                        "imagePost": {
+                            "images": [
+                                {"imageURL": {"urlList": ["https://cdn.example.com/1.jpeg?sig=1"]}},
+                            ]
+                        },
+                    },
+                    0,
+                )
+                m.get_info_extractor.return_value = mock_ie
+                m.extract_info.return_value = {
+                    "id": "111222333444555666",
+                    "uploader": ".suuizu",
+                    "title": "Track",
+                    "ext": "mp3",
+                }
+                m.prepare_filename.return_value = expected_audio
+
+                def fake_proc(info, download=True):
+                    os.makedirs(os.path.dirname(expected_audio), exist_ok=True)
+                    with open(expected_audio, "wb") as f:
+                        f.write(b"mp3-bytes")
+
+                m.process_ie_result.side_effect = fake_proc
+                return m
+
+            mock_ydl_cls.side_effect = make_ydl
+
+            url = "https://www.tiktok.com/@.suuizu/photo/111222333444555666"
+            dl1 = TikTokDownloader(
+                "smilelife17s",
+                download_path=tmpdir,
+                cookies_path=os.path.join(tmpdir, "no.txt"),
+                with_photo_audio=False,
+            )
+            self.assertEqual(dl1.download_videos([url]), {"downloaded": 1, "skipped": 0, "failed": 0})
+            self.assertFalse(os.path.exists(expected_audio))
+            self.assertEqual(mock_get.call_count, 1)
+
+            # Re-run with --photo-audio: images skipped locally, missing audio downloaded
+            dl2 = TikTokDownloader(
+                "smilelife17s",
+                download_path=tmpdir,
+                cookies_path=os.path.join(tmpdir, "no.txt"),
+                with_photo_audio=True,
+            )
+            self.assertEqual(dl2.download_videos([url]), {"downloaded": 0, "skipped": 1, "failed": 0})
+            self.assertTrue(os.path.exists(expected_audio))
+            self.assertEqual(mock_get.call_count, 1)
+
+    @patch("src.downloader.yt_dlp.YoutubeDL")
+    def test_video_skips_trailing_dot_variant_without_duplicate(self, mock_ydl_cls):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            creator_dir = os.path.join(tmpdir, "alone.fixer")
+            os.makedirs(creator_dir, exist_ok=True)
+            legacy_file = os.path.join(creator_dir, "My long truncated title....mp4")
+            with open(legacy_file, "wb") as f:
+                f.write(b"existing-video")
+
+            mock_ydl = MagicMock()
+            mock_ydl.extract_info.return_value = {
+                "id": "7472034540308024582",
+                "uploader": "alone.fixer",
+                "title": "My long truncated title...",
+                "ext": "mp4",
+                "formats": [{"vcodec": "h264", "acodec": "aac"}],
+            }
+            mock_ydl.prepare_filename.return_value = os.path.join(creator_dir, "My long truncated title...mp4")
+            mock_ydl_cls.return_value = mock_ydl
+
+            dl = TikTokDownloader("smilelife17s", download_path=tmpdir, cookies_path=os.path.join(tmpdir, "no.txt"))
+            summary = dl.download_videos(["https://www.tiktok.com/@alone.fixer/video/7472034540308024582"])
+
+            self.assertEqual(summary, {"downloaded": 0, "skipped": 1, "failed": 0})
+            mock_ydl.process_ie_result.assert_not_called()
+            self.assertEqual(os.listdir(creator_dir), ["My long truncated title....mp4"])
+
+    @patch("src.downloader.yt_dlp.YoutubeDL")
+    def test_video_title_collision_with_different_post_id_saves_separate_file(self, mock_ydl_cls):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            creator_dir = os.path.join(tmpdir, "creator")
+            os.makedirs(creator_dir, exist_ok=True)
+            first_file = os.path.join(creator_dir, "Same Title....mp4")
+            with open(first_file, "wb") as f:
+                f.write(b"video-1")
+
+            mock_ydl = MagicMock()
+            mock_ydl.extract_info.return_value = {
+                "id": "2222222222222222222",
+                "uploader": "creator",
+                "title": "Same Title...",
+                "ext": "mp4",
+                "formats": [{"vcodec": "h264", "acodec": "aac"}],
+            }
+            mock_ydl.prepare_filename.side_effect = lambda info: os.path.join(
+                creator_dir,
+                f"{info['title']}.mp4" if "[" in info["title"] else "Same Title....mp4",
+            )
+
+            def fake_proc(info, download=True):
+                p = os.path.join(creator_dir, f"{info['title']}.mp4")
+                with open(p, "wb") as f:
+                    f.write(b"video-2")
+
+            mock_ydl.process_ie_result.side_effect = fake_proc
+            mock_ydl_cls.return_value = mock_ydl
+
+            dl = TikTokDownloader("smilelife17s", download_path=tmpdir, cookies_path=os.path.join(tmpdir, "no.txt"))
+            dl._load_index()
+            dl._record_downloaded("1111111111111111111", [first_file])
+            dl._save_index()
+
+            summary = dl.download_videos(["https://www.tiktok.com/@creator/video/2222222222222222222"])
+            self.assertEqual(summary, {"downloaded": 1, "skipped": 0, "failed": 0})
+            self.assertEqual(
+                sorted(os.listdir(creator_dir)),
+                ["Same Title... [2222222222222222222].mp4", "Same Title....mp4"],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

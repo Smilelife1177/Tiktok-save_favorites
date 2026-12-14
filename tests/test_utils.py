@@ -26,6 +26,10 @@ class TestUtils(unittest.TestCase):
     def test_sanitize_filename(self):
         self.assertEqual(sanitize_filename("hello<>:\"/\\|?*world"), "helloworld")
         self.assertEqual(sanitize_filename("Привіт світ... "), "Привіт світ")
+        self.assertEqual(sanitize_filename(".suuizu"), ".suuizu")
+        self.assertEqual(sanitize_filename("  .suuizu... "), ".suuizu")
+        self.assertEqual(sanitize_filename("."), "untitled")
+        self.assertEqual(sanitize_filename(".."), "untitled")
         self.assertEqual(sanitize_filename(""), "untitled")
         self.assertEqual(len(sanitize_filename("a" * 200, max_length=50)), 50)
 
