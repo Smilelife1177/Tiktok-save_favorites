@@ -46,6 +46,7 @@ python main.py
 - `--count N` / `-c N`: Maximum number of favorites to collect (default: `100`)
 - `--type {all,videos,photos}` / `-t`: Download all favorites, only videos, or only photo carousels
 - `--output DIR` / `-o DIR`: Custom output directory (default: `downloads`)
+- `--workers N` / `-w N`: Number of parallel download workers (default: `3`)
 - `--photo-audio`: Also save background `.mp3` audio for photo posts
 - `--overwrite`: Re-download files even if they already exist
 - `--verbose` / `-v`: Show full `yt-dlp` diagnostic logs

@@ -69,6 +69,13 @@ def build_parser():
         help="Re-download files even if they already exist locally",
     )
     parser.add_argument(
+        "-w",
+        "--workers",
+        type=int,
+        default=3,
+        help="Number of concurrent download workers (default: 3)",
+    )
+    parser.add_argument(
         "-v",
         "--verbose",
         action="store_true",
@@ -107,12 +114,17 @@ def main(argv=None):
         print("[!] --count must be a positive integer.")
         sys.exit(1)
 
+    if args.workers <= 0:
+        print("[!] --workers must be a positive integer.")
+        sys.exit(1)
+
     from src.downloader import run_downloader
 
     print("=== TikTok Favorites Downloader ===")
     print(f"User      : @{nickname}")
     print(f"Limit     : {args.count}")
     print(f"Media     : {args.media_type}")
+    print(f"Workers   : {args.workers}")
     print(f"Output    : {os.path.abspath(args.output)}")
     print("===================================")
 
@@ -126,6 +138,7 @@ def main(argv=None):
                 with_photo_audio=args.photo_audio,
                 overwrite=args.overwrite,
                 verbose=args.verbose,
+                workers=args.workers,
             )
         )
     except KeyboardInterrupt:

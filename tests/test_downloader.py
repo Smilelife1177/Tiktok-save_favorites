@@ -40,7 +40,7 @@ class TestDownloader(unittest.TestCase):
             ".jpg",
         )
 
-    @patch("src.downloader.requests.get")
+    @patch("src.downloader.requests.Session.get")
     def test_download_image_preserves_query_signature_and_skips_existing(self, mock_get):
         requested_urls = []
 
@@ -71,7 +71,7 @@ class TestDownloader(unittest.TestCase):
             self.assertEqual(summary2, {"downloaded": 0, "skipped": 1, "failed": 0})
             self.assertEqual(len(requested_urls), 1)
 
-    @patch("src.downloader.requests.get")
+    @patch("src.downloader.requests.Session.get")
     @patch("src.downloader.yt_dlp.YoutubeDL")
     def test_photo_url_extracts_image_post_via_video_url(self, mock_ydl_cls, mock_get):
         mock_get.return_value = _FakeResponse(b"photo-bytes", "image/jpeg")
@@ -194,6 +194,89 @@ class TestDownloader(unittest.TestCase):
             self.assertIsNone(ydl)
             self.assertIsNone(info)
             self.assertEqual(err, "still rate limited")
+
+    @patch("src.downloader.yt_dlp.YoutubeDL")
+    def test_video_fast_skip_index_and_redownload_if_deleted(self, mock_ydl_cls):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            creator_dir = os.path.join(tmpdir, "creator")
+            os.makedirs(creator_dir, exist_ok=True)
+            expected_path = os.path.join(creator_dir, "Clip.mp4")
+
+            def fake_process(info, download=True):
+                with open(expected_path, "wb") as f:
+                    f.write(b"video-bytes")
+
+            mock_ydl = MagicMock()
+            mock_ydl.extract_info.return_value = {
+                "id": "1234567890123456789",
+                "uploader": "creator",
+                "title": "Clip",
+                "formats": [{"vcodec": "h264", "acodec": "aac"}],
+            }
+            mock_ydl.prepare_filename.return_value = expected_path
+            mock_ydl.process_ie_result.side_effect = fake_process
+            mock_ydl_cls.return_value = mock_ydl
+
+            dl = TikTokDownloader("smilelife17s", download_path=tmpdir, cookies_path=os.path.join(tmpdir, "no.txt"))
+            url = "https://www.tiktok.com/@creator/video/1234567890123456789"
+
+            summary1 = dl.download_videos([url])
+            self.assertEqual(summary1, {"downloaded": 1, "skipped": 0, "failed": 0})
+            self.assertEqual(mock_ydl.extract_info.call_count, 1)
+
+            # Second run must skip from local index WITHOUT calling YoutubeDL at all
+            mock_ydl_cls.reset_mock()
+            mock_ydl.extract_info.reset_mock()
+            summary2 = dl.download_videos([url])
+            self.assertEqual(summary2, {"downloaded": 0, "skipped": 1, "failed": 0})
+            mock_ydl_cls.assert_not_called()
+            mock_ydl.extract_info.assert_not_called()
+
+            # Deleting the file from disk must invalidate cache and re-download
+            os.remove(expected_path)
+            summary3 = dl.download_videos([url])
+            self.assertEqual(summary3, {"downloaded": 1, "skipped": 0, "failed": 0})
+            self.assertTrue(os.path.exists(expected_path))
+
+    @patch("src.downloader.yt_dlp.YoutubeDL")
+    def test_parallel_workers_download_multiple_videos(self, mock_ydl_cls):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            def make_ydl(*args, **kwargs):
+                m = MagicMock()
+                def fake_extract(url, download=False):
+                    vid = url.rsplit("/", 1)[-1]
+                    return {
+                        "id": vid,
+                        "uploader": "creator",
+                        "title": f"vid_{vid}",
+                        "formats": [{"vcodec": "h264", "acodec": "aac"}],
+                    }
+                m.extract_info.side_effect = fake_extract
+                m.prepare_filename.side_effect = lambda info: os.path.join(tmpdir, "creator", f"{info['title']}.mp4")
+                def fake_proc(info, download=True):
+                    p = os.path.join(tmpdir, "creator", f"{info['title']}.mp4")
+                    os.makedirs(os.path.dirname(p), exist_ok=True)
+                    with open(p, "wb") as f:
+                        f.write(b"mp4")
+                m.process_ie_result.side_effect = fake_proc
+                return m
+
+            mock_ydl_cls.side_effect = make_ydl
+
+            dl = TikTokDownloader("smilelife17s", download_path=tmpdir, cookies_path=os.path.join(tmpdir, "no.txt"), workers=2)
+            urls = [
+                "https://www.tiktok.com/@creator/video/1111111111111111111",
+                "https://www.tiktok.com/@creator/video/2222222222222222222",
+                "https://www.tiktok.com/@creator/video/3333333333333333333",
+            ]
+            summary = dl.download_videos(urls)
+            self.assertEqual(summary, {"downloaded": 3, "skipped": 0, "failed": 0})
+
+            # Second run skips all 3 from local cache with zero YoutubeDL creation
+            mock_ydl_cls.reset_mock()
+            summary2 = dl.download_videos(urls)
+            self.assertEqual(summary2, {"downloaded": 0, "skipped": 3, "failed": 0})
+            mock_ydl_cls.assert_not_called()
 
 
 if __name__ == "__main__":

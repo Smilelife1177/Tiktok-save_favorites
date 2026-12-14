@@ -18,6 +18,25 @@ FAVORITES_LIST_FALLBACK_SELECTOR = (
 SUPPORTED_PATH_MARKERS = ("/video/", "/photo/", "/item/")
 FAVORITES_TAB_LABELS = ("Favorites", "Збережене", "Обране", "Избранное")
 
+_EXTRACT_HREFS_JS = """(selectors) => {
+    for (const sel of selectors) {
+        const nodes = document.querySelectorAll(sel);
+        if (nodes.length > 0) {
+            return Array.from(nodes, a => a.getAttribute('href')).filter(Boolean);
+        }
+    }
+    return [];
+}"""
+
+_WAIT_FOR_GROWTH_JS = """([selectors, prevCount]) => {
+    for (const sel of selectors) {
+        const len = document.querySelectorAll(sel).length;
+        if (len > prevCount) return true;
+        if (len > 0) return false;
+    }
+    return false;
+}"""
+
 
 class TikTokScraper:
     def __init__(self, nickname, cookies_path="tiktok_cookies.txt", user_data_dir=None):
@@ -38,13 +57,19 @@ class TikTokScraper:
         """Attempt to locate and click the Favorites tab automatically."""
         try:
             await page.wait_for_load_state("domcontentloaded", timeout=15000)
-            await asyncio.sleep(2)
 
-            tab = await page.query_selector('[data-e2e="favorites-tab"]')
+            try:
+                tab = await page.wait_for_selector('[data-e2e="favorites-tab"]', timeout=5000)
+            except Exception:
+                tab = None
+
             if tab:
                 print("[*] Found Favorites tab. Opening...")
                 await tab.click()
-                await asyncio.sleep(3)
+                try:
+                    await page.wait_for_selector(FAVORITES_ITEM_SELECTOR, timeout=5000)
+                except Exception:
+                    await asyncio.sleep(1)
                 return True
 
             for label in FAVORITES_TAB_LABELS:
@@ -52,7 +77,10 @@ class TikTokScraper:
                 if await locator.count() > 0:
                     print(f"[*] Found '{label}' tab. Opening...")
                     await locator.click()
-                    await asyncio.sleep(3)
+                    try:
+                        await page.wait_for_selector(FAVORITES_ITEM_SELECTOR, timeout=5000)
+                    except Exception:
+                        await asyncio.sleep(1)
                     return True
 
             print("[!] Could not auto-detect the Favorites tab.")
@@ -70,6 +98,7 @@ class TikTokScraper:
         collected = []
         collected_set = set()
         seen_all = set()
+        selectors = [FAVORITES_ITEM_SELECTOR, FAVORITES_LIST_FALLBACK_SELECTOR]
 
         async with async_playwright() as p:
             try:
@@ -109,17 +138,11 @@ class TikTokScraper:
                         print("[-] Reached wait timeout (3 min). Proceeding with items collected so far.")
                         break
 
-                    elements = await page.query_selector_all(FAVORITES_ITEM_SELECTOR)
-                    if not elements:
-                        elements = await page.query_selector_all(FAVORITES_LIST_FALLBACK_SELECTOR)
+                    hrefs = await page.evaluate(_EXTRACT_HREFS_JS, selectors)
 
                     new_raw_on_pass = 0
-                    for el in elements:
-                        try:
-                            href = await el.get_attribute("href")
-                        except Exception:
-                            continue
-                        if not href or not any(m in href for m in SUPPORTED_PATH_MARKERS):
+                    for href in hrefs:
+                        if not any(m in href for m in SUPPORTED_PATH_MARKERS):
                             continue
 
                         full_url = f"https://www.tiktok.com{href}" if href.startswith("/") else href
@@ -144,7 +167,7 @@ class TikTokScraper:
                         if elapsed - last_status_time >= 15:
                             last_status_time = elapsed
                             print("[?] Waiting for Favorites items to appear... Ensure you are logged in and on the Favorites tab.")
-                        await asyncio.sleep(2)
+                        await asyncio.sleep(1.5)
                         continue
 
                     if new_raw_on_pass == 0:
@@ -155,8 +178,18 @@ class TikTokScraper:
                     else:
                         idle_scrolls = 0
 
+                    prev_dom_count = len(hrefs)
                     await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
-                    await asyncio.sleep(3)
+                    try:
+                        await page.wait_for_function(
+                            _WAIT_FOR_GROWTH_JS,
+                            arg=[selectors, prev_dom_count],
+                            timeout=2500,
+                        )
+                        # Brief settle for sibling items in the newly appended batch
+                        await asyncio.sleep(0.25)
+                    except Exception:
+                        pass
             except Exception as e:
                 print(f"[!] Browser stopped while scanning ({e}). Using {len(collected)} items collected so far.")
             finally:
