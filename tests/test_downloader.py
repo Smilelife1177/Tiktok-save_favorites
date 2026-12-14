@@ -134,6 +134,67 @@ class TestDownloader(unittest.TestCase):
         self.assertTrue(TikTokScraper._matches_media_type("https://www.tiktok.com/@u/video/1", "videos"))
         self.assertFalse(TikTokScraper._matches_media_type("https://www.tiktok.com/@u/video/1", "photos"))
 
+    @patch("src.downloader.time.sleep")
+    @patch("src.downloader.yt_dlp.YoutubeDL")
+    def test_cookie_client_retries_with_fresh_instance_before_no_cookie_fallback(self, mock_ydl_cls, mock_sleep):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cookies_file = os.path.join(tmpdir, "cookies.txt")
+            with open(cookies_file, "w", encoding="utf-8") as f:
+                f.write(".tiktok.com\tTRUE\t/\tTRUE\t2147483647\tsessionid\tabc123\n")
+
+            primary_cookie_ydl = MagicMock()
+            primary_cookie_ydl.extract_info.side_effect = RuntimeError("transient glitch")
+
+            fresh_cookie_ydl = MagicMock()
+            fresh_cookie_ydl.extract_info.return_value = {
+                "id": "7665691852967841038",
+                "uploader": "gh0stlynatsuki",
+                "title": "Sloth if",
+                "formats": [{"vcodec": "h264", "acodec": "aac"}],
+            }
+            fresh_cookie_ydl.prepare_filename.return_value = os.path.join(tmpdir, "gh0stlynatsuki", "Sloth if.mp4")
+
+            no_cookie_ydl = MagicMock()
+            no_cookie_ydl.extract_info.side_effect = RuntimeError("Log in for access")
+
+            mock_ydl_cls.side_effect = [primary_cookie_ydl, no_cookie_ydl, fresh_cookie_ydl]
+
+            dl = TikTokDownloader("smilelife17s", download_path=tmpdir, cookies_path=cookies_file)
+            self.assertTrue(dl._has_login_cookie())
+            summary = dl.download_videos(["https://www.tiktok.com/@gh0stlynatsuki/video/7665691852967841038"])
+
+            self.assertEqual(summary, {"downloaded": 1, "skipped": 0, "failed": 0})
+            no_cookie_ydl.extract_info.assert_not_called()
+            fresh_cookie_ydl.process_ie_result.assert_called_once()
+            mock_sleep.assert_called_once_with(1.5)
+
+    @patch("src.downloader.time.sleep")
+    @patch("src.downloader.yt_dlp.YoutubeDL")
+    def test_no_cookie_login_error_does_not_mask_cookie_error(self, mock_ydl_cls, mock_sleep):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cookies_file = os.path.join(tmpdir, "cookies.txt")
+            with open(cookies_file, "w", encoding="utf-8") as f:
+                f.write(".tiktok.com\tTRUE\t/\tTRUE\t2147483647\tsessionid\tabc123\n")
+
+            primary_cookie_ydl = MagicMock()
+            primary_cookie_ydl.extract_info.side_effect = RuntimeError("rate limited")
+            fresh_cookie_ydl = MagicMock()
+            fresh_cookie_ydl.extract_info.side_effect = RuntimeError("still rate limited")
+            no_cookie_ydl = MagicMock()
+            no_cookie_ydl.extract_info.side_effect = RuntimeError(
+                "This post may not be comfortable for some audiences. Log in for access."
+            )
+
+            mock_ydl_cls.side_effect = [primary_cookie_ydl, no_cookie_ydl, fresh_cookie_ydl]
+
+            dl = TikTokDownloader("smilelife17s", download_path=tmpdir, cookies_path=cookies_file)
+            clients = dl._get_ydl_clients()
+            ydl, info, err = dl._extract_info_with_fallback("https://www.tiktok.com/@u/video/1", clients)
+
+            self.assertIsNone(ydl)
+            self.assertIsNone(info)
+            self.assertEqual(err, "still rate limited")
+
 
 if __name__ == "__main__":
     unittest.main()

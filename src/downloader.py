@@ -1,4 +1,5 @@
 import os
+import time
 from urllib.parse import urlparse
 
 import requests
@@ -84,6 +85,8 @@ class TikTokDownloader:
             "outtmpl": f"{self.download_path}/%(uploader)s/%(title)s.%(ext)s",
             "trim_file_name": 120,
             "overwrites": self.overwrite,
+            "retries": 3,
+            "extractor_retries": 3,
             "quiet": not self.verbose,
             "no_warnings": not self.verbose,
             "ignoreerrors": False,
@@ -94,6 +97,22 @@ class TikTokDownloader:
         if use_cookies and os.path.exists(self.cookies_path):
             opts["cookiefile"] = self.cookies_path
         return opts
+
+    def _has_login_cookie(self):
+        """Return True if cookies_path exists and appears to contain an active TikTok session."""
+        if not os.path.exists(self.cookies_path):
+            return False
+        try:
+            with open(self.cookies_path, "r", encoding="utf-8") as f:
+                for line in f:
+                    if not line or line.startswith("#"):
+                        continue
+                    parts = line.rstrip("\n").split("\t")
+                    if len(parts) >= 7 and parts[5] in ("sessionid", "sessionid_ss", "sid_tt"):
+                        return True
+        except Exception:
+            return False
+        return False
 
     def _get_ydl_clients(self, audio_only=False):
         """Yield (label, YoutubeDL) instances, preferring cookies when available."""
@@ -189,7 +208,7 @@ class TikTokDownloader:
         if not post_id:
             return None, author_hint, None
 
-        for _, ydl in clients:
+        for label, ydl in clients:
             try:
                 ie = ydl.get_info_extractor("TikTok")
                 if hasattr(ie, "_extract_web_data_and_status"):
@@ -197,19 +216,62 @@ class TikTokDownloader:
                     if video_data:
                         return video_data, author_hint, post_id
             except Exception:
-                continue
+                if label == "with cookies":
+                    time.sleep(1.5)
+                    fresh_ydl = yt_dlp.YoutubeDL(self._build_ydl_opts(use_cookies=True))
+                    try:
+                        ie = fresh_ydl.get_info_extractor("TikTok")
+                        if hasattr(ie, "_extract_web_data_and_status"):
+                            video_data, _ = ie._extract_web_data_and_status(video_url, post_id)
+                            if video_data:
+                                return video_data, author_hint, post_id
+                    except Exception:
+                        pass
+                    finally:
+                        try:
+                            fresh_ydl.close()
+                        except Exception:
+                            pass
         return None, author_hint, post_id
 
-    def _extract_info_with_fallback(self, url, clients):
-        """Try extracting yt-dlp info across available clients, returning (ydl, info, last_error)."""
+    @staticmethod
+    def _is_login_required_error(err_msg):
+        lowered = err_msg.lower()
+        return "log in for access" in lowered or "requiring login" in lowered
+
+    def _extract_info_with_fallback(self, url, clients, extra_clients=None):
+        """Try extracting yt-dlp info across available clients with a fresh cookie retry."""
+        cookie_err = ""
         last_err = ""
-        for _, ydl in clients:
+        for label, ydl in clients:
             try:
                 info = ydl.extract_info(url, download=False)
                 if info:
                     return ydl, info, ""
             except Exception as e:
-                last_err = str(e)
+                err_str = str(e)
+                last_err = err_str
+                if label == "with cookies":
+                    cookie_err = err_str
+                    time.sleep(1.5)
+                    fresh_ydl = yt_dlp.YoutubeDL(self._build_ydl_opts(use_cookies=True))
+                    try:
+                        info = fresh_ydl.extract_info(url, download=False)
+                        if info:
+                            if extra_clients is not None:
+                                extra_clients.append(fresh_ydl)
+                            return fresh_ydl, info, ""
+                    except Exception as retry_e:
+                        cookie_err = str(retry_e)
+                        last_err = cookie_err
+                    try:
+                        fresh_ydl.close()
+                    except Exception:
+                        pass
+
+        # Avoid masking an authenticated failure with a misleading "Log in for access" from the no-cookie fallback
+        if cookie_err and self._is_login_required_error(last_err) and not self._is_login_required_error(cookie_err):
+            return None, None, cookie_err
         return None, None, last_err
 
     def _handle_photo_post(self, url, clients):
@@ -303,6 +365,11 @@ class TikTokDownloader:
 
         os.makedirs(self.download_path, exist_ok=True)
         clients = self._get_ydl_clients()
+        extra_clients = []
+
+        if not self._has_login_cookie():
+            print("[!] Warning: No active TikTok login session cookie found in cookies file.")
+            print("[!] Restricted or private posts may fail unless you are logged in inside the browser.")
 
         downloaded_count = 0
         skipped_count = 0
@@ -338,7 +405,7 @@ class TikTokDownloader:
 
                 # Regular video URL (or slideshow hosted under /video/)
                 print(f"[{idx}/{total}] [VIDEO] {url}")
-                ydl, info, err = self._extract_info_with_fallback(url, clients)
+                ydl, info, err = self._extract_info_with_fallback(url, clients, extra_clients=extra_clients)
                 if not info or ydl is None:
                     failed_items.append((url, err or "Extraction failed"))
                     print(f"  [ERR] Could not extract video info: {err}")
@@ -396,6 +463,11 @@ class TikTokDownloader:
                     print(f"  [ERR] Download failed: {e}")
         finally:
             for _, client in clients:
+                try:
+                    client.close()
+                except Exception:
+                    pass
+            for client in extra_clients:
                 try:
                     client.close()
                 except Exception:
